@@ -62,10 +62,12 @@
  * metamethod C functions (no call site to deliver to) error out.
  *
  * INSTRUCTION ENCODING (aopcodes.h): OP>>25, A>>17 (8 bits), B>>9,
- * C&0xFF. Rk operands: the 9-bit field (bit 8 = k flag); for B that is
- * word bits 9..17, so a k-flagged B shares bit 17 with A's bit 0 — the
- * encoder must keep A even for such instructions (frozen contract; the
- * VM just reads the 9 bits). iABx: Bx = i & 0x1FFFF; sBx = Bx - 0x10000.
+ * C&0xFF. Rk encoding applies to the C field: 9 bits (8-bit index +
+ * k flag in word bit 8). The nominal Rk-in-B bit (word bit 17)
+ * collides with A's bit 0, so the VM reads every B operand as a plain
+ * register; constants reach arithmetic through the *K opcodes
+ * (documented contract problem). iABx: Bx = i & 0x1FFFF;
+ * sBx = Bx - 0x10000.
  *
  * TABLE ENGINE: 0-based array part is a documented deviation from Lua's
  * 1-based internals (keys 1..ause at apart[0..ause-1]); linear-probe
@@ -110,10 +112,7 @@ static inline int32_t sBx_get(Instruction i) {
   return (int32_t)Bx_GET(i) - 0x10000;
 }
 
-/* Rk field readers: 9-bit fields (index + k flag in bit 8). */
-static inline uint32_t kBfld(Instruction i) {
-  return ((uint32_t)i >> 9) & 0x1FFu;
-}
+/* Rk field reader for C (9-bit: index + k flag in bit 8 of the word). */
 static inline uint32_t kCfld(Instruction i) {
   return (uint32_t)i & 0x1FFu;
 }
@@ -148,7 +147,8 @@ static inline GCProto **proto_subs(GCProto *p) {
   return (GCProto **)(proto_consts(p) + p->nconsts);
 }
 static inline uint8_t *proto_updesc(GCProto *p) {
-  return (uint8_t *)(proto_subs(p) + p->nproto);
+  /* lines[ncodes] sits between subprotos and updesc (aobj.h comment) */
+  return (uint8_t *)((uint16_t *)(proto_subs(p) + p->nproto) + p->ncodes);
 }
 
 static inline Value *clo_upvals(GCClosure *cl) {
@@ -563,6 +563,46 @@ static struct CYCtx {
 static Value yieldbuf[A_MAXARGS];    /* static yield buffer (documented) */
 static uint32_t yieldn;
 
+/* Pending yield call site, one per yielded coroutine: a_yield records
+ * where the suspended C call's results must go when the coroutine is
+ * resumed (a_resume delivers the resumer's rets[0..*nret) there — the
+ * frozen a_resume signature has no separate input channel, so rets is
+ * in-mode for a yielding coro and out-mode otherwise; documented). */
+typedef struct Pend { GCCoro *co; uint8_t kind; uint32_t dst, want; } Pend;
+static Pend *pend;
+static uint32_t pendn, pendcap;
+
+static void pend_set(a_State *S, GCCoro *co, uint8_t kind,
+                     uint32_t dst, uint32_t want) {
+  for (uint32_t j = 0; j < pendn; j++)
+    if (pend[j].co == co) {           /* overwrite (same coro yields again) */
+      pend[j].kind = kind; pend[j].dst = dst; pend[j].want = want;
+      return;
+    }
+  if (pendn == pendcap) {
+    pendcap = pendcap ? pendcap * 2u : 16u;
+    pend = a_partgrow(S, pend, (size_t)(pendcap / 2u) * sizeof(Pend),
+                      (size_t)pendcap * sizeof(Pend));
+  }
+  pend[pendn].co = co; pend[pendn].kind = kind;
+  pend[pendn].dst = dst; pend[pendn].want = want;
+  pendn++;
+}
+
+static Pend *pend_get(GCCoro *co) {
+  for (uint32_t j = 0; j < pendn; j++)
+    if (pend[j].co == co) return &pend[j];
+  return NULL;
+}
+
+static void pend_del(GCCoro *co) {
+  for (uint32_t j = 0; j < pendn; j++)
+    if (pend[j].co == co) {
+      pend[j] = pend[--pendn];
+      return;
+    }
+}
+
 static void a_exec(a_State *S, GCCoro *co, uint32_t entry);
 static void frame_pushlua_at(a_State *S, GCCoro *co, GCClosure *cl,
                              uint32_t nargs, uint32_t fbase);
@@ -719,8 +759,9 @@ static void deliver_core(a_State *S, GCCoro *co, uint32_t dst,
   if (co->frames > 0) {
     Frame *cf = &co->frame[co->frames - 1];
     if (all) {
-      uint32_t t = dst + nres - cf->fbase;
-      if (t > cf->top) cf->top = (uint16_t)t;
+      /* want-all: the floating top IS the last result slot + 1 (Lua's
+       * L->top = res + nres), even when below maxstack */
+      cf->top = (uint16_t)(dst + nres - cf->fbase);
       if (dst + nres > co->top) co->top = dst + nres;   /* high-water */
     } else if (cf->clo != NULL && cf->clo->proto != NULL) {
       cf->top = cf->clo->proto->maxstack;               /* normal reset */
@@ -869,9 +910,13 @@ Cfn a_cclo_fnv(Value v) {
 /* 9. The dispatch loop                                                */
 /* ================================================================== */
 
+/* B operand: PLAIN REGISTER. aopcodes.h's Rk-in-B (bit 8 of the B field
+ * = word bit 17) collides with A's bit 0 in this encoding, so the VM
+ * reads B as a register everywhere and constants go through the *K
+ * opcodes (contract problem, documented in the report). C is a true
+ * 9-bit Rk field (its k bit is word bit 8, free). */
 #define R(x)    st[base + (uint32_t)(x)]
-#define RKB     (RKC_ISK(kBfld(i)) ? k[RKC_IDX(kBfld(i))] \
-                                   : st[base + (uint32_t)RKC_IDX(kBfld(i))])
+#define RKB     (st[base + (uint32_t)B_GET(i)])
 #define RKCV    (RKC_ISK(kCfld(i)) ? k[RKC_IDX(kCfld(i))] \
                                    : st[base + (uint32_t)RKC_IDX(kCfld(i))])
 
@@ -1724,9 +1769,16 @@ int a_yield(a_State *S, Value *args, uint16_t n) {
   if (cyctx.kind == YK_META)
     a_error(S, "attempt to yield across a metamethod C boundary");
   if (n > A_MAXARGS) a_error(S, "too many results to yield");
+  GCCoro *co = S->curr;
+  /* record the pending call site for the next resume */
+  if (cyctx.kind == YK_FRAME) {
+    Frame *fr = &co->frame[co->frames - 1];
+    pend_set(S, co, YK_FRAME, fr->retreg >> 16, fr->retreg & RETWANT);
+  } else {
+    pend_set(S, co, YK_INLINE, cyctx.dst, cyctx.want);
+  }
   for (uint16_t j = 0; j < n; j++) yieldbuf[j] = args[j];
   yieldn = n;
-  GCCoro *co = S->curr;
   co->status = CORO_YIELD;
   co->hdr.flags |= F_CORO_YIELD;
   longjmp(a_yieldjmp, 1);
@@ -1744,6 +1796,22 @@ int a_resume(a_State *S, GCCoro *co, Value *rets, int *nret) {
     a_error(S, "cannot resume running coroutine");
   if (co->status == CORO_DONE || co->status == CORO_ERROR)
     a_error(S, "cannot resume dead coroutine");
+
+  /* Re-resume of a yielded coroutine: rets[0..*nret) are the values the
+   * resumer passes in — deliver them to the pending yield call site. */
+  if (co->status == CORO_YIELD) {
+    Pend *p = pend_get(co);
+    if (p != NULL) {
+      uint32_t in = (nret != NULL && *nret > 0) ? (uint32_t)*nret : 0u;
+      uint32_t dst = p->dst, want = p->want;
+      uint8_t kind = p->kind;
+      if (kind == YK_FRAME)
+        frame_pop(S, co);               /* the yielded C frame retires */
+      deliver_core(S, co, dst, want, in, false, rets, 0);
+      pend_del(co);
+    }
+    co->status = CORO_SUSPENDED;       /* about to run again */
+  }
 
   GCCoro *prev = S->curr;
   jmp_buf syjmp;
@@ -1771,6 +1839,7 @@ int a_resume(a_State *S, GCCoro *co, Value *rets, int *nret) {
       outn = co->top;
     } else {
       co->status = CORO_ERROR;              /* message in S->errmsg */
+      pend_del(co);
       memcpy(a_yieldjmp, syjmp, sizeof(jmp_buf));
       a_yield_armed = syarmed;
       cyctx = scy;
@@ -1779,18 +1848,10 @@ int a_resume(a_State *S, GCCoro *co, Value *rets, int *nret) {
       return -1;
     }
   } else {
-    /* yield landed: deliver the values as the pending call's results */
+    /* yield landed: the values go out to the resumer; the pending call
+     * site stays unresolved until the next resume (see above). */
     yielded = true;
     outn = yieldn;
-    if (cyctx.kind == YK_INLINE && cyctx.co == co) {
-      deliver_core(S, co, cyctx.dst, cyctx.want, yieldn, false, yieldbuf, 0);
-    } else if (cyctx.kind == YK_FRAME && cyctx.co == co) {
-      Frame *fr = &co->frame[co->frames - 1];
-      uint32_t dst = fr->retreg >> 16;
-      uint32_t want = fr->retreg & RETWANT;
-      frame_pop(S, co);
-      deliver_core(S, co, dst, want, yieldn, false, yieldbuf, 0);
-    }
     co->status = CORO_YIELD;
     co->hdr.flags |= F_CORO_YIELD;
     memcpy(S->errjmp, sejmp, sizeof(jmp_buf));
