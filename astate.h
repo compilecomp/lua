@@ -94,4 +94,19 @@ int     a_yield(a_State *S, Value *args, uint16_t n);
 void    a_frame_pushlua(a_State *S, GCCoro *co, GCClosure *cl,
                         uint16_t nargs);
 
+/* --- metamethod engine (aexec.c) ------------------------------------ */
+/* Look up __<event> on obj's metatable; if found, call it with (a,b)
+ * and store the single result in *res. Returns true if it ran.       */
+bool a_trymeta(a_State *S, Value obj, const char *event,
+               Value a, Value b, Value *res);
+
+/* --- C function call convention ------------------------------------- */
+/* A C function (Cfn) is called with its arguments in S->cframe[0 ..
+ * S->ctop-1]. It writes its results to S->cframe[0..n-1], sets
+ * S->ctop = n, and returns n >= 0. On error it calls a_error() (which
+ * longjmps). Only aexec.c sets up/restores cframe around the call.     */
+
+/* --- standard libraries (alib.c) ------------------------------------ */
+void a_openlibs(a_State *S);   /* registers base/math/string/table/coro */
+
 #endif /* ACSLUA_ASTATE_H */
