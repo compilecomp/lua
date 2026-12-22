@@ -380,7 +380,7 @@ int main(void) {
       OP_MAKE(OP_MOVE, 3, 1, 0),                 /* reload (window) */
       OP_MAKE(OP_CALL, 3, 1, 2),                 /* f() -> R3      */
       OP_MAKE(OP_MOVE, 4, 0, 0),                 /* R0 through upv */
-      OP_MAKE(OP_RETURN, 2, 3, 0),               /* R2,R3,R4       */
+      OP_MAKE(OP_RETURN, 2, 4, 0),               /* R2,R3,R4       */
       OP_MAKE(OP_EXTRAARG, 0, 0, 0),
       OP_MAKE(OP_EXTRAARG, 0, 0, 0)
     };
