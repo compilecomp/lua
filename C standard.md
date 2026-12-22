@@ -1,6 +1,8 @@
 # ACS: Extreme Memory and Execution Efficiency Standard
 
-**Version:** 0.9 Draft  
+**Controlling Amendment:** Sections 51–67 of this revision impose the mandatory whole-program storage-reuse model. Where an earlier section uses weaker wording such as SHOULD, MAY, or “consider”, the later mandatory requirements control. A project-specific exception must identify the exact correctness, concurrency, ABI, hardware, or timing constraint that prevents reuse. Convenience, readability alone, or local ownership preference is not an acceptable exception.
+
+**Version:** 1.0 Draft  
 **Classification:** Mandatory Engineering Standard  
 **Language:** ISO C23  
 **Normative Standard:** ISO/IEC 9899:2024  
@@ -2263,3 +2265,858 @@ A statement that a separate buffer is simpler, more readable, or more convenient
 A change that removes a buffer, overlays two lifetimes, reuses a workspace, or eliminates a copy SHOULD include the before-and-after storage map and relevant execution measurements.
 
 The preferred implementation is the one that performs the required work with the fewest simultaneously live bytes and the least unnecessary memory traffic, while preserving the required semantics and execution characteristics.
+
+
+---
+
+# 51. Whole-Program Minimum-Storage Doctrine
+
+## 51.1 Primary Rule
+
+The implementation SHALL use the smallest practical set of physical storage locations capable of representing all information that must exist simultaneously during every permitted execution.
+
+Every object, buffer, array, cache, queue, pool, table, temporary, intermediate result, and metadata field SHALL be treated as a consumer of a finite shared storage resource.
+
+A new physical storage region SHALL NOT be introduced merely because a new function, module, algorithmic phase, or source file needs temporary data. The implementation SHALL first attempt to assign that data to an existing storage region whose previous contents are dead and whose alignment, size, type-access, lifetime, and ownership conditions permit reuse.
+
+The following rule is mandatory:
+
+> A byte of storage SHALL be assigned to a new logical use as soon as the previous logical use has ended and no remaining execution context can observe or modify the previous value.
+
+The rule applies across functions and modules, not merely within one function.
+
+## 51.2 No Per-Module Memory Ownership by Default
+
+Modules SHALL NOT independently reserve duplicate scratch storage when their operations are scheduled sequentially or can safely share a caller-owned workspace.
+
+The program SHALL have a whole-program storage plan. Module boundaries SHALL describe access to that plan; they SHALL NOT automatically create new physical memory reservations.
+
+A module requiring scratch storage SHALL receive a workspace view or storage handle from its owner, unless it proves that its state must persist independently or execute concurrently.
+
+Module-local static scratch arrays, module-local duplicate arenas, and module-local copies of shared immutable data are prohibited when an existing program-owned region can serve the same purpose.
+
+## 51.3 No Arbitrary Per-Module Quotas
+
+Memory budgets SHALL NOT be treated as the optimization objective.
+
+The optimization objective is to remove unnecessary simultaneous storage and reduce the number of distinct physical bytes required by the complete program.
+
+Memory reports SHALL be used to identify storage, compare alternatives, and verify reductions. Passing a quota does not prove that storage has been minimized.
+
+A smaller configured limit, a larger configured limit, or a statement that the program is “within budget” does not satisfy a storage-reuse requirement.
+
+## 51.4 What Cannot Be Reused
+
+Two independent values that must both remain valid and independently observable at the same time cannot occupy the same byte range.
+
+Storage SHALL remain distinct only when simultaneous liveness, alignment, object representation, ABI, external observability, device ownership, or a required execution schedule prevents safe overlap.
+
+Every such non-reuse case SHALL be recorded in the storage map with its specific reason. “The code is easier this way” is not sufficient.
+
+---
+
+# 52. Mandatory Whole-Program Storage Inventory
+
+## 52.1 Inventory Scope
+
+The program SHALL maintain an inventory of all nontrivial storage consumers, including:
+
+- Static and thread-local objects.
+- Automatic objects with material stack cost.
+- Arrays and structure instances.
+- Function-local scratch buffers.
+- Module workspaces.
+- Heap or custom-allocator objects.
+- Arena and pool backing regions.
+- Queue and ring-buffer storage.
+- Parser and serializer state.
+- Compression and decompression state.
+- Network and file I/O buffers.
+- DMA and device-transfer buffers.
+- Caches and lookup tables.
+- Error and diagnostic buffers.
+- Library-owned buffers where discoverable.
+- Alignment gaps and allocator metadata.
+
+Scalar values held only in registers need not be assigned a byte-addressed storage slot unless they spill or are address-taken. The generated implementation SHALL be inspected when register pressure or spills are material.
+
+## 52.2 Required Record
+
+Each inventory entry SHALL identify:
+
+- Logical object name and owning operation.
+- Required size and alignment.
+- C type or permitted representation.
+- First point at which the value becomes required.
+- Last point at which the value can be observed or modified.
+- All pointer escapes and retained references.
+- Whether the object is address-sensitive.
+- Whether the object is accessed by another thread, interrupt, callback, signal handler, DMA engine, or device.
+- Whether its contents must survive a phase transition.
+- Which physical storage region currently serves it.
+- Which other logical objects share that region at different times.
+
+“Last source-level use” SHALL NOT automatically be treated as the end of an object's C lifetime. The analysis SHALL respect the C storage-duration and lifetime rules. Where a shorter lifetime is needed, the source SHALL express it using an appropriate inner block, helper scope, or explicit overlay representation.
+
+## 52.3 Transitive Ownership
+
+Storage ownership SHALL be followed through every pointer, view, handle, callback, and external interface.
+
+A buffer is not reusable merely because the function that created it has returned. It is reusable only after every borrower, retained pointer, asynchronous operation, and device access has ended.
+
+Returning a pointer, storing it globally, placing it in a queue, registering a callback, or submitting it to a device extends the practical ownership interval and SHALL be reflected in the inventory.
+
+---
+
+# 53. Mandatory Lifetime-Interference Analysis
+
+## 53.1 Interference Model
+
+Every storage consumer SHALL be represented as a node in a whole-program lifetime-interference model.
+
+Two nodes SHALL interfere when their values must coexist or when either value may still be accessed while the other is in use.
+
+An interference relation SHALL be added for at least these cases:
+
+- Both objects are live on the same permitted execution path.
+- One object is used by a callee while the other remains live in the caller.
+- Two operations can execute concurrently.
+- An interrupt or callback can access one object while another operation uses the candidate shared region.
+- A DMA engine or device retains access.
+- A pointer or view to the earlier object remains valid or may be used.
+- An ABI, external interface, or address-stability contract requires a distinct stable object.
+- A transaction requires both old and new values to remain available.
+
+Objects that do not interfere SHALL be assigned to the same storage where size, alignment, type, and lifetime rules allow.
+
+## 53.2 Storage Coloring
+
+The implementation SHALL perform storage coloring or an equivalent explicit allocation analysis.
+
+The analysis SHALL assign logical objects to physical regions such that:
+
+1. Interfering objects never occupy overlapping bytes.
+2. Non-interfering objects reuse the same bytes wherever legal.
+3. Each region satisfies the maximum alignment requirement of its assigned objects.
+4. Each region is large enough for the largest simultaneously assigned object or set of non-overlapping subobjects.
+5. The allocation includes only unavoidable alignment gaps.
+6. No pointer to a retired logical object is used after reassignment.
+
+For known object types, explicit union overlays SHALL be preferred over undocumented assumptions about compiler stack-slot reuse.
+
+For general allocated storage, allocation and typed access SHALL follow C23 allocated-storage, effective-type, alignment, and object-lifetime requirements.
+
+## 53.3 Byte-Range Reuse
+
+Reuse SHALL be evaluated at byte-range granularity, not only at whole-buffer granularity.
+
+When two concurrently live objects occupy disjoint subranges of one backing region, they SHALL share the same backing region rather than cause separate backing allocations.
+
+When a large object is dead, its entire storage extent becomes eligible for reassignment. When only part of a region is dead, that portion SHALL be considered for reuse if a correct aligned layout can be formed.
+
+Padding and unused tails SHALL be examined for reuse by other non-overlapping data. They SHALL not be treated as free for arbitrary typed access unless object representation and C access rules permit that use.
+
+## 53.4 Mutually Exclusive Control-Flow Paths
+
+Objects used only on mutually exclusive branches SHALL share storage when their representations and lifetimes permit it.
+
+An implementation SHALL NOT reserve separate maximum-sized buffers for mutually exclusive branches without proving that overlay is impossible or violates a required execution property.
+
+A tagged union or a phase-specific workspace SHALL be used for known mutually exclusive alternatives.
+
+## 53.5 Nested Lifetimes
+
+Nested operations have overlapping lifetimes when the caller's data remains live while a callee executes.
+
+A caller-owned workspace SHALL be partitioned so the callee receives only the region it needs. The callee SHALL not allocate a second copy of storage already owned by the caller.
+
+When helper operations execute sequentially, their scratch regions SHALL be assigned to the same workspace offsets where their lifetimes do not overlap.
+
+---
+
+# 54. Source-Level Lifetime Control
+
+## 54.1 Lexical Scope Is Mandatory Evidence
+
+C automatic objects that are declared in a block generally remain within their language-defined lifetime until that block's execution ends. The fact that a variable is not used after a statement does not, by itself, end its C lifetime.
+
+When two large automatic objects are needed in separate phases, they SHALL be placed in non-overlapping scopes or represented by an explicit overlay.
+
+Preferred form:
+
+```c
+void process(void)
+{
+    {
+        struct decode_workspace decode;
+        decode_input(&decode);
+        consume_decoded_data(&decode);
+    }
+
+    {
+        struct sort_workspace sort;
+        sort_results(&sort);
+    }
+}
+```
+
+The source scopes establish non-overlapping automatic lifetimes. The compiler's stack report SHALL verify whether the stack storage is actually reused.
+
+This source pattern alone does not guarantee that the compiler assigns identical stack addresses. If exact overlay is required, use an explicit shared workspace representation and inspect the resulting layout.
+
+## 54.2 Explicit Union Workspace
+
+Known mutually exclusive object types SHALL be represented by an explicit union workspace where appropriate.
+
+Example:
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+
+struct decode_workspace {
+    uint8_t input[1024];
+    size_t input_length;
+};
+
+struct sort_workspace {
+    uint32_t indices[256];
+    size_t count;
+};
+
+union phase_workspace {
+    struct decode_workspace decode;
+    struct sort_workspace sort;
+};
+
+static union phase_workspace workspace;
+```
+
+The program SHALL access the member corresponding to the current phase and SHALL NOT continue accessing a previous phase's member after changing the workspace role.
+
+The required storage is based on the union's size and alignment, not the sum of all member sizes. The actual `sizeof` and `alignof` results SHALL be checked on the target.
+
+A union SHALL not be used as an excuse for unrestricted type punning. Each phase SHALL initialize and access its selected representation according to C23 rules.
+
+## 54.3 Inner Blocks and Helper Functions
+
+Large automatic objects SHALL be placed in the narrowest valid scope.
+
+Sequential helper operations SHOULD receive a shared workspace slice rather than each declaring a separate large local array.
+
+A helper function SHALL not retain workspace pointers after returning unless the caller's ownership contract explicitly permits it.
+
+## 54.4 Address-Taken Locals
+
+Taking the address of a local object can prevent register allocation and may require memory storage.
+
+The address of a scalar local SHALL not be taken solely to simulate pass-by-reference when a value parameter or direct calculation is suitable.
+
+Address-taken locals in hot paths SHALL be reviewed for stack and spill costs.
+
+---
+
+# 55. One Workspace Per Simultaneous Execution, Not Per Operation
+
+## 55.1 Central Workspace Ownership
+
+The program SHALL define a small number of workspace ownership domains based on actual simultaneous execution:
+
+- One main-thread workspace for serialized main-thread phases.
+- One workspace per simultaneously active worker only when workers genuinely operate concurrently.
+- One interrupt workspace only where interrupt execution requires independently live temporary state.
+- One device/DMA region only for storage simultaneously owned by the device.
+
+The number of workspaces SHALL be based on maximum simultaneous owners, not the number of modules, functions, or operation types.
+
+## 55.2 Caller-Owned Scratch
+
+Large scratch storage SHALL be supplied by the caller or by the owning execution domain.
+
+A function SHALL not declare its own full-size scratch buffer when the caller can provide a compatible slice of an existing workspace.
+
+Preferred interface:
+
+```c
+struct scratch_view {
+    unsigned char *data;
+    size_t size;
+};
+
+bool transform(
+    struct scratch_view scratch,
+    const unsigned char *input,
+    size_t input_size
+);
+```
+
+The implementation SHALL define the typed storage and alignment contract for `scratch.data`. A byte pointer alone does not make arbitrary casts or typed object access valid.
+
+## 55.3 Workspace Partitioning
+
+A workspace SHALL be partitioned according to the maximum simultaneous live requirements of its current phase.
+
+Sequential phases SHALL reuse offsets.
+
+Nested phases SHALL receive subregions of the parent workspace. Once a child phase returns, its subregion SHALL become available to the next child.
+
+A workspace allocator SHALL use the simplest metadata capable of satisfying the lifetime pattern. For strictly nested lifetimes, a mark-and-rewind allocator SHALL be preferred over a general free-list allocator because it avoids per-object free metadata and fragmentation.
+
+## 55.4 Workspace Reset
+
+A phase workspace SHALL be reset immediately after its final consumer completes.
+
+Resetting an arena SHALL normally reset its allocation position and ownership state; it SHALL not clear every byte unless clearing is required for security or correctness.
+
+A reset SHALL invalidate all handles and pointers into the retired region. Debug builds SHOULD detect use after reset.
+
+## 55.5 Reentrancy
+
+A single shared workspace SHALL not be used by nested or concurrent calls that require independent live temporary data.
+
+If reentrancy is mandatory, the implementation SHALL either:
+
+- Partition a single backing region into non-overlapping per-invocation slices; or
+- Serialize the operation where permitted; or
+- Provide one workspace for each genuinely simultaneous invocation.
+
+The implementation SHALL not allocate one maximum-size workspace per possible call site when a smaller bounded set of execution lanes satisfies the schedule.
+
+---
+
+# 56. Destructive Reuse and In-Place Processing
+
+## 56.1 In-Place First
+
+Every transformation SHALL be designed in this order:
+
+1. Transform the input in place.
+2. Transform using a smaller scratch region.
+3. Transform by streaming through a reusable buffer.
+4. Transform using a shared phase workspace.
+5. Allocate a second complete representation only when the preceding methods cannot preserve semantics.
+
+A complete second copy of an input or output SHALL require an explicit proof that in-place or streaming operation is invalid.
+
+## 56.2 Read/Write Cursor Processing
+
+When an input can be compacted or transformed without preserving the original bytes, the implementation SHALL use read and write cursors over the same buffer.
+
+The write cursor SHALL never overwrite input bytes that have not yet been consumed.
+
+The algorithm SHALL prove its read/write ordering and bounds.
+
+This pattern SHALL be preferred for:
+
+- Whitespace removal.
+- Token compaction.
+- Escape-sequence decoding when output never expands beyond available capacity.
+- Filtering.
+- Deleting elements from packed arrays.
+- In-place normalization.
+- Removing redundant entries.
+
+## 56.3 Streaming Instead of Materialization
+
+A complete intermediate result SHALL not be materialized when the next stage can consume data incrementally.
+
+Pipelines SHALL pass bounded chunks through one reusable buffer where the format and algorithms permit it.
+
+Parsers SHALL consume bounded input views rather than first copying complete input into a second string.
+
+Serializers SHALL write directly to the final destination where the destination contract permits it.
+
+Compression and decompression SHALL use bounded streaming state rather than full-input and full-output duplicate buffers unless a format or interface requires random access to both.
+
+## 56.4 Buffer Rotation
+
+When two buffers are required by an algorithm, their roles SHALL be rotated by changing references or indices rather than copying their contents after each pass.
+
+A buffer swap SHALL exchange ownership or role identifiers; it SHALL not copy the payload.
+
+The algorithm SHALL verify that the final result is in the required buffer before returning.
+
+## 56.5 Double Buffering
+
+Double buffering SHALL be prohibited unless simultaneous producer/consumer progress or a hardware interface requires both buffers to be live.
+
+When double buffering is necessary, buffer capacity SHALL be the smallest capacity that preserves the required throughput and latency.
+
+A third buffer SHALL not be introduced by default.
+
+---
+
+# 57. Pools, Free Lists, and Object Compaction
+
+## 57.1 Intrusive Free Lists
+
+When objects occupy fixed-size slots, free-list linkage SHALL be stored inside the unused slot whenever alignment and representation permit.
+
+The allocator SHALL not maintain a separate allocation record for each slot if the same information can safely occupy the free slot itself.
+
+A slot SHALL have exactly one state: live object or free-list node. The program SHALL not read object fields while the slot contains free-list metadata.
+
+A union SHALL be used for known live and free representations where required to make storage sharing explicit.
+
+## 57.2 Pool Metadata
+
+Pool metadata SHALL be minimized.
+
+Separate occupancy arrays, free bitmaps, per-object allocation flags, and generation arrays SHALL not be duplicated when one representation can safely provide the required information.
+
+If a free-list itself establishes which slots are available, a second occupancy bitmap SHALL not be retained unless needed for corruption detection, constant-time membership checks, concurrency, or another verified requirement.
+
+Any extra metadata SHALL have an explicit purpose and measured cost.
+
+## 57.3 Slot Size Classes
+
+A pool SHALL not create many size classes without evidence that the classes reduce total wasted space and allocation cost.
+
+The implementation SHALL avoid excessive internal fragmentation caused by placing small objects in oversized slots.
+
+Where object sizes are known, storage SHALL be grouped by compatible size and alignment. Related lifetimes SHALL share the same physical pool whenever possible.
+
+## 57.4 Dense-Array Compaction
+
+When stable addresses are not required, deletion from a dense array SHOULD move the final live element into the vacated slot and decrement the live count.
+
+This avoids permanent holes and avoids per-element allocation metadata.
+
+The implementation SHALL update all references or use stable handles where required.
+
+Raw pointers to elements SHALL not be retained across compaction.
+
+## 57.5 Handle Design
+
+When references must survive object movement, handles SHALL be evaluated against raw pointers.
+
+A handle SHALL use the smallest representation that safely identifies a slot and, where required, its generation.
+
+Generation fields SHALL not be omitted when stale-handle aliasing can cause incorrect access. Safety requirements take precedence over saving a small number of metadata bytes.
+
+---
+
+# 58. State, Variant, and Optional-Data Reuse
+
+## 58.1 Tagged Variants
+
+An object that has mutually exclusive states with different payload types SHALL use a tagged union or an equivalent shared representation.
+
+It SHALL not reserve separate full-size payloads for states that cannot coexist.
+
+The tag SHALL identify the currently valid representation.
+
+Only the currently valid member SHALL be accessed under the documented union and effective-type rules.
+
+## 58.2 Optional Payloads
+
+Optional payloads SHALL not be embedded in every record when most records do not require them and a shared pool or compact side store consumes less total memory.
+
+For sparse optional data, use a compact index, presence bitmap, or packed payload store only after accounting for metadata and lookup costs.
+
+For dense optional data, inline storage MAY be smaller and faster. The selected design SHALL compare the complete aggregate representation.
+
+## 58.3 State-Dependent Storage
+
+A state machine SHALL reuse state-specific temporary storage across transitions.
+
+A transition SHALL retire the previous state's temporary data before assigning the same region to the next state's representation.
+
+State transitions SHALL explicitly invalidate stale views and pointers.
+
+## 58.4 Sentinel Values
+
+A sentinel MAY eliminate a separate presence field only when the sentinel is outside the complete valid value domain and the resulting representation remains unambiguous.
+
+A valid data value SHALL not be sacrificed or silently reinterpreted as a sentinel merely to save one byte.
+
+---
+
+# 59. Strings, Input, and Protocol Data
+
+## 59.1 No Duplicate Input Copies
+
+Input SHALL be read into the final reusable input workspace whenever the source interface permits it.
+
+Parsing SHALL operate on that buffer directly.
+
+Tokenization SHALL use offsets or bounded views into the original input instead of allocating a separate string for each token.
+
+The original input SHALL not be copied solely to add terminators if a pointer-and-length representation is sufficient.
+
+## 59.2 Compact Token References
+
+Token references SHALL use the smallest valid representation for the maximum input size.
+
+A bounded input below the representable range of a smaller offset type SHOULD use offsets rather than full native pointers when the total token table becomes smaller and access remains efficient.
+
+The input base address SHALL be stored once when multiple token offsets refer to the same input buffer.
+
+A token record SHALL not store both start, end, length, pointer, and duplicate null-termination metadata when fewer fields fully represent the required view.
+
+## 59.3 String Interning
+
+Repeated immutable strings SHALL be stored once when deduplication reduces total payload plus index overhead.
+
+Fixed vocabularies SHOULD use compact integer identifiers instead of repeated text.
+
+String interning SHALL not be used when its hash table, offsets, and metadata exceed the duplicate string storage it removes.
+
+## 59.4 Encoding and Compression
+
+Static or persistent repeated data SHALL be evaluated for compact encoding when the reduction in stored bytes exceeds decoding tables, metadata, and runtime workspace.
+
+Delta encoding, run-length encoding, dictionary encoding, and bit packing SHALL be considered for suitable data distributions.
+
+Compression SHALL not be used on already incompressible data when its metadata and CPU cost increase total resource use.
+
+## 59.5 Null Termination
+
+A string SHALL not store both a null terminator and a separate length unless both are independently required by interfaces or operations.
+
+When the length is already known and a pointer-length view suffices, repeated scans for the terminator SHALL be eliminated.
+
+When a C string interface is required, the terminating null byte SHALL be included in capacity calculations.
+
+---
+
+# 60. Static and Read-Only Storage
+
+## 60.1 Constant Data
+
+Immutable data SHALL be stored once.
+
+Identical tables, format strings, constant labels, and lookup data SHALL not be duplicated across modules.
+
+Large constant data SHALL remain in read-only storage or nonvolatile memory where the target architecture supports it and where access cost is acceptable.
+
+A `const` qualifier alone SHALL not be treated as proof that the object resides in ROM or flash. Linker placement SHALL be verified.
+
+## 60.2 Runtime Copies of Constants
+
+A constant table SHALL not be copied into RAM during startup when it can be read directly from its original read-only location.
+
+If the target requires copying for access speed or hardware operation, the copy SHALL be justified by measured performance and accounted for as a live storage consumer.
+
+## 60.3 Duplicate Tables
+
+A module SHALL reference the canonical shared table rather than declaring a private duplicate.
+
+Per-module copies of immutable lookup tables SHALL be prohibited unless the linker and binary inspection prove they are merged or a target-specific access requirement makes duplication necessary.
+
+## 60.4 Generated Data
+
+Generated lookup tables SHALL be deduplicated before being emitted into C source.
+
+Generated source SHALL not create duplicate constant objects for identical data.
+
+---
+
+# 61. Metadata Minimization
+
+## 61.1 Derive Instead of Store
+
+Metadata SHALL be derived from existing state whenever the derivation is cheap and unambiguous.
+
+Examples include:
+
+- Array element index derived from traversal position.
+- Byte length derived from element count and element size when multiplication is safe.
+- End offset derived from start offset and length.
+- Occupancy inferred from a valid state encoding when all states remain representable.
+- Object location derived from a pool base and slot index.
+- Fixed capacity derived from the declared array extent.
+
+The same value SHALL not be stored in several forms without a measured reason.
+
+## 61.2 Store Once
+
+A collection-level property SHALL be stored once at collection level rather than repeated in every element.
+
+A base pointer SHALL be stored once for a group of relative offsets.
+
+A shared length SHALL be stored once when every member uses the same bounded source.
+
+Per-element copies of invariant metadata SHALL be removed.
+
+## 61.3 Intrusive Metadata
+
+When a data object is not live, its unused payload bytes SHOULD hold the metadata needed to link or identify the free slot.
+
+When an object becomes live, free metadata SHALL be retired before object fields are initialized.
+
+This reuse SHALL use an explicit representation and valid alignment. The allocator SHALL not access the live object through an incompatible type.
+
+## 61.4 Avoid Metadata-Heavy Abstractions
+
+A general-purpose container SHALL not be used when its capacity fields, allocator pointer, iterator state, node links, or control block create unnecessary storage for a fixed and simple workload.
+
+A specialized fixed-capacity representation SHALL be preferred when it removes metadata without weakening correctness.
+
+---
+
+# 62. Concurrency, Scheduling, and Memory Reduction
+
+## 62.1 Concurrency Has a Storage Cost
+
+Each simultaneously executing operation may require independently live state and workspace.
+
+The implementation SHALL calculate the storage cost of concurrency before introducing additional workers, queues, in-flight requests, or asynchronous operations.
+
+Parallelism SHALL not be introduced when its additional simultaneous storage violates the system's primary memory objective and the required throughput can be achieved through bounded serialization.
+
+## 62.2 Serialization for Reuse
+
+Operations with large mutually exclusive workspaces SHALL be serialized when serialization preserves required external behavior, deadline, and throughput requirements.
+
+The scheduler SHALL reuse the same workspace for the serialized operations.
+
+A scheduler SHALL not create a separate workspace per task type merely because tasks have different names.
+
+## 62.3 Minimum Simultaneous In-Flight Work
+
+The number of queued and in-flight items SHALL be the smallest number that satisfies required throughput and latency.
+
+Queue depth SHALL not be increased speculatively.
+
+Each additional in-flight item SHALL have its payload, metadata, and associated scratch state included in simultaneous-storage analysis.
+
+## 62.4 Per-Thread Storage
+
+Thread-local storage SHALL not duplicate data that is immutable and shareable.
+
+Per-thread scratch storage SHALL be reduced to the actual simultaneous requirement of that thread.
+
+Where workers are scheduled from a fixed pool, the workspace SHALL belong to the worker execution lane and be reused for each assigned task.
+
+## 62.5 Interrupts and Asynchronous Operations
+
+Interrupt and asynchronous operations SHALL use the smallest independently live storage region.
+
+If an interrupt can preempt an operation that owns a workspace, the interrupt SHALL not reuse that workspace unless the access protocol proves that the preempted operation's data is not needed and cannot be corrupted.
+
+DMA buffers SHALL be reused only after device ownership has ended and all required completion ordering has been established.
+
+---
+
+# 63. General-Purpose Allocation Prohibition
+
+## 63.1 Direct Allocation
+
+Portable application modules SHALL NOT call `malloc`, `calloc`, `realloc`, or `free` directly.
+
+The standard heap SHALL not be used as the default storage strategy.
+
+All storage requests that genuinely require runtime allocation SHALL pass through the single approved storage subsystem.
+
+## 63.2 Approved Storage Classes
+
+The storage subsystem SHALL provide only the allocation classes required by the actual program:
+
+- Phase workspace for mutually exclusive temporary operations.
+- Stack-like region workspace for nested temporary lifetimes.
+- Fixed-size pool for recurring fixed-size objects with independent lifetimes.
+- Bounded variable-size region only where object sizes genuinely vary.
+- Persistent storage only for objects whose lifetimes genuinely outlast a phase.
+
+The implementation SHALL not provide a more general allocator merely because it is convenient.
+
+## 63.3 No Allocation for Temporary Convenience
+
+Temporary values SHALL use existing objects, local scalar values, caller-owned workspaces, or reusable regions.
+
+A function SHALL not allocate a heap object solely to avoid passing a workspace parameter.
+
+A function SHALL not allocate a second copy to simplify a transformation that can operate in place.
+
+## 63.4 Reallocation
+
+Reallocation SHALL not be the default growth strategy.
+
+A collection SHALL use its existing backing storage where possible.
+
+If growth is essential, the implementation SHALL account for whether the old and new blocks coexist during the operation. The design SHALL avoid a full duplicate peak where a bounded incremental strategy, fixed block sequence, or storage handoff can meet the interface requirements.
+
+---
+
+# 64. C23 Object-Lifetime and Correctness Constraints on Reuse
+
+## 64.1 Storage Reuse Does Not Cancel C Object Rules
+
+Physical bytes may be reused only when the old object is no longer accessed and the new object can validly exist in that storage under C23 rules.
+
+A pointer to an object SHALL not be used after that object's lifetime ends.
+
+Every transition SHALL establish:
+
+- The previous object's final access has completed.
+- No borrower or asynchronous actor retains access.
+- The new storage size is sufficient.
+- The new alignment requirement is met.
+- The new object's lifetime and initialization are valid.
+- Subsequent accesses use permitted types and representations.
+
+## 64.2 Character Storage Is Not a Universal Typed Arena
+
+A declared character array SHALL not automatically be treated as a universal arena for arbitrary typed objects.
+
+Sufficient size and alignment alone do not authorize every typed access.
+
+Known alternatives SHALL use explicit union representations where appropriate.
+
+General allocated storage SHALL be managed according to C23 allocated-storage and effective-type rules.
+
+## 64.3 Union Discipline
+
+Union storage SHALL be used to share bytes between known mutually exclusive object representations.
+
+The implementation SHALL track which member is currently intended for access.
+
+The program SHALL initialize the selected member and access it through valid expressions.
+
+Union overlays SHALL not be used as unrestricted type-punning mechanisms.
+
+## 64.4 Alignment
+
+The shared region SHALL satisfy the strictest alignment requirement of every object assigned to it during the region's lifetime.
+
+When a workspace contains differently aligned subregions, every offset SHALL be calculated with checked alignment arithmetic.
+
+Alignment gaps SHALL be included in the storage map and considered for other compatible, non-overlapping objects.
+
+## 64.5 Pointer Invalidation
+
+At the end of a storage assignment, every pointer, view, iterator, and handle referring to the retired object SHALL be considered invalid unless the contract expressly preserves the object.
+
+Debug builds SHOULD poison or otherwise mark retired storage. Production builds SHALL not clear the entire region merely to mark it unused unless security requires clearing.
+
+---
+
+# 65. Mandatory Reuse Audit for Every Change
+
+Every change that creates, enlarges, retains, or duplicates storage SHALL trigger a reuse audit.
+
+The review SHALL answer, with concrete references to the storage plan:
+
+1. Can the data be eliminated?
+2. Can it be derived instead of stored?
+3. Can the operation consume the input directly?
+4. Can the operation overwrite the input safely?
+5. Can the result be streamed to the next consumer?
+6. Can a previously used buffer be reused?
+7. Can the same physical bytes serve an earlier or later phase?
+8. Can mutually exclusive branches overlay their storage?
+9. Can a union represent mutually exclusive state payloads?
+10. Can the function receive a workspace slice instead of declaring local scratch?
+11. Can two modules share the same workspace because they do not execute simultaneously?
+12. Can the scheduler reduce simultaneous workspace ownership without violating required timing?
+13. Can the collection be compacted instead of retaining holes?
+14. Can index or offset references replace larger per-object references?
+15. Can allocator metadata be stored inside free slots?
+16. Can duplicate metadata be derived or eliminated?
+17. Can immutable data be stored once and shared?
+18. Can a full-size intermediate be replaced by a small streaming window?
+19. Does a device, thread, callback, interrupt, or caller still own the candidate region?
+20. Does the proposed overlay satisfy C23 lifetime, alignment, effective-type, and access rules?
+
+A new storage region SHALL be rejected until each applicable question has been answered.
+
+---
+
+# 66. Required Whole-Program Storage Artifacts
+
+## 66.1 Storage Map
+
+The repository SHALL maintain a whole-program storage map showing:
+
+- Every backing region.
+- Its size and alignment.
+- Its storage duration.
+- Its owner.
+- The logical objects assigned to it.
+- The execution phases in which each logical object is live.
+- The objects that overlay one another.
+- The portions that remain unused and why.
+- The concurrent owners, if any.
+
+## 66.2 Lifetime Map
+
+A lifetime map SHALL identify when each nontrivial object becomes live and ceases to be accessible.
+
+The map SHALL include callbacks, interrupts, device transfers, queues, and retained references.
+
+## 66.3 Overlay Map
+
+An overlay map SHALL show which logical objects occupy the same bytes at different times.
+
+For each overlay, it SHALL state the largest size, required alignment, and the phase transitions at which the representation changes.
+
+## 66.4 Unreused Storage Report
+
+Every material storage region that cannot be overlaid, compacted, shared, or eliminated SHALL appear in an unreused-storage report.
+
+The report SHALL state the exact reason, such as:
+
+- Values must coexist.
+- Address stability is required.
+- External interface requires the representation.
+- Device ownership is active.
+- Concurrency requires distinct instances.
+- Alignment or object-access rules prevent the proposed overlay.
+- The proposed reuse violates timing or externally visible behavior.
+
+The report SHALL not use “convenience”, “future-proofing”, “just in case”, or “the module owns its own buffer” as acceptable reasons.
+
+## 66.5 Binary and Runtime Verification
+
+The storage plan SHALL be compared against:
+
+- Linker map files.
+- Object-size and alignment reports.
+- Stack-usage reports.
+- Allocation traces or allocator counters.
+- Peak live-memory measurements.
+- Maximum-concurrency tests.
+- Maximum-input tests.
+
+The source storage map and actual executable behavior SHALL agree. A source-level overlay that the compiler does not implement as intended SHALL be corrected or explicitly accounted for.
+
+---
+
+# 67. Absolute Storage-Reuse Acceptance Principle
+
+ACS SHALL not accept a design merely because it is bounded, fits available memory, uses a custom allocator, or has a low allocation count.
+
+The design SHALL demonstrate that it has eliminated unnecessary storage and reused every region that can safely serve more than one logical purpose.
+
+The default presumption SHALL be that a new buffer is unnecessary until the reuse audit proves otherwise.
+
+The default presumption SHALL be that two sequential operations share one workspace until a real lifetime, concurrency, alignment, object-access, device, or timing constraint proves otherwise.
+
+The default presumption SHALL be that a temporary result is consumed and retired immediately rather than retained for later convenience.
+
+The default presumption SHALL be that an input buffer is reused for subsequent processing rather than copied into another buffer.
+
+The default presumption SHALL be that a free pool slot is reused before any new slot or backing region is created.
+
+The default presumption SHALL be that immutable data exists once and is shared.
+
+The default presumption SHALL be that a data structure is compacted or reused rather than allowing dead capacity to accumulate.
+
+The program SHALL minimize the maximum number of simultaneously live bytes over every permitted execution path and concurrency state. It SHALL also minimize avoidable memory traffic caused by moving or duplicating those bytes.
+
+**Every byte that can safely be reused SHALL be reused. Every byte that cannot be reused SHALL have a specific, verifiable reason for remaining distinct.**
+
+---
+
+# References and Conformance Notes
+
+The controlling language rules are those of ISO/IEC 9899:2024 (C23), particularly the provisions governing object storage duration and lifetime, object representation, alignment, unions, allocated storage, effective type, and permitted object access.
+
+The official WG14 project page identifies ISO/IEC 9899:2024 as C23 and lists the corresponding committee drafts. The WG14 C23 issue log records clarifications and issues concerning object access and effective type:
+
+- [WG14 C standard revision status](https://www.open-std.org/jtc1/sc22/wg14/www/projects.html)
+- [WG14 C23 issue log](https://open-std.org/jtc1/sc22/wg14/issues/c23/log.html)
+- [WG14 document archive](https://www.open-std.org/jtc1/sc22/wg14/www/docs/)
+
+These references do not replace the published ISO standard. Where a draft, compiler, or secondary reference differs from ISO/IEC 9899:2024, the published standard controls.
