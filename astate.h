@@ -84,6 +84,23 @@ void    a_gcfull(a_State *S);                /* full collection        */
 /* --- string interning (agc.c, §59.3) ------------------------------- */
 GCString *a_intern(a_State *S, const char *p, uint32_t len);
 
+/* --- raw part storage (§63.1 approved subsystem) -------------------
+ * For address-stable grown parts owned by GC objects: table apart/hpart,
+ * coroutine stack/frame arrays, and state-internal arrays. NOT GC objects;
+ * marked through their owners; freed by the sweep when the owner dies. */
+void *a_partnew(a_State *S, size_t sz);
+void  a_partfree(a_State *S, void *p);
+void *a_partgrow(a_State *S, void *p, size_t oldsz, size_t newsz);
+
+/* --- subsystem lifecycle (agc.c) ----------------------------------- */
+void a_gcinit(a_State *S);      /* zero + bootstrap strtab/gray/etc    */
+void a_gcshutdown(a_State *S);  /* full GC then release every region  */
+
+/* --- protected calls (astate.c) ------------------------------------- */
+/* Run fn(S,ud) with an error recovery point. Returns 0 on normal return,
+ * nonzero if a_error longjmp'd (message in S->errmsg).                   */
+int a_pcall(a_State *S, void (*fn)(a_State *, void *), void *ud);
+
 /* --- errors (astate.c) ---------------------------------------------- */
 void a_error(a_State *S, const char *fmt, ...);   /* noreturn via longjmp */
 
